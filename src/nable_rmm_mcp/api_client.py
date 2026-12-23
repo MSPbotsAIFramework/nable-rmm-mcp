@@ -1,5 +1,8 @@
 import asyncio
+import logging
+import re
 from typing import Any
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -18,6 +21,46 @@ _MAX_BACKOFF_SECONDS = 20.0
 # this is safe to share across tenants/requests (see server.py's contextvar-
 # based credential isolation, which is what actually keeps tenants apart).
 _http_client: httpx.AsyncClient | None = None
+# Changing calls use a client that never follows redirects.
+_write_client: httpx.AsyncClient | None = None
+
+# The api key travels in the URL query, so it must never reach a log line, an
+# exception text or an envelope.
+_APIKEY_RE = re.compile(r"(apikey=)[^&\s\"'<>)]*", re.IGNORECASE)
+
+
+def scrub(text: str, api_key: str | None = None) -> str:
+    """Replace the api key (query form, raw and URL-encoded) with ***."""
+    text = _APIKEY_RE.sub(r"\1***", str(text))
+    if api_key:
+        for variant in {api_key, quote(api_key, safe=""), quote(api_key)}:
+            if variant:
+                text = text.replace(variant, "***")
+    return text
+
+
+class _RedactFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = scrub(record.getMessage())
+            record.args = None
+        except Exception:  # never break logging
+            pass
+        return True
+
+
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).addFilter(_RedactFilter())
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+UNKNOWN_MESSAGE = (
+    "Result unknown: the change may already have been carried out; check first "
+    "(look in N-able RMM) and do not run it again before that."
+)
+NOT_RUN_MESSAGE = (
+    "Not carried out: N-able RMM is rate limiting (HTTP 429). Nothing was changed. "
+    "Retry later; it can be sent again."
+)
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -25,6 +68,13 @@ def _get_http_client() -> httpx.AsyncClient:
     if _http_client is None:
         _http_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True)
     return _http_client
+
+
+def _get_write_client() -> httpx.AsyncClient:
+    global _write_client
+    if _write_client is None:
+        _write_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
+    return _write_client
 
 
 # HTTP status_code -> (error code, retryable). status_code 0 means a network/
@@ -113,15 +163,42 @@ class NableError(Exception):
         status_code: int | None = None,
         xml_error_code: str | None = None,
         code_override: str | None = None,
+        write: bool = False,
+        outcome: str | None = None,
     ):
+        message = scrub(message)
         self.message = message
+        self.write = write
+        # For a change: "unknown" (may have been carried out), "not_run" (429)
+        # or "refused" (vendor's real reason). None for reads.
+        self.outcome = outcome
+        self.refused = outcome == "refused" if write else None
         self.status_code = status_code
         self.xml_error_code = xml_error_code
         self.code_override = code_override
         suffix = f" ({xml_error_code})" if xml_error_code else ""
         super().__init__(f"N-able RMM API error{suffix}: {message}")
 
+    @property
+    def _code(self) -> str:
+        return self._classify()[0]
+
+    @property
+    def retryable(self) -> bool:
+        return self._classify()[1]
+
     def _classify(self) -> tuple[str, bool]:
+        if self.write:
+            if self.outcome == "not_run":
+                return "rate_limited", True
+            if self.outcome == "unknown":
+                return "upstream_error", False
+            # refused: the vendor's real reason, never retryable
+            if self.code_override is not None:
+                return self.code_override, False
+            if self.status_code:
+                return _classify_http(self.status_code)[0], False
+            return _classify_embedded(self.message)[0], False
         if self.code_override is not None:
             return self.code_override, _CODE_RETRYABLE[self.code_override]
         if self.status_code is not None:
@@ -190,11 +267,81 @@ class NableClient:
             base_url = f"https://{base_url}"
         return base_url
 
-    async def call(self, service: str, params: dict | None = None) -> Any:
+    def _unknown(self, detail: str) -> NableError:
+        return NableError(
+            f"{UNKNOWN_MESSAGE} ({scrub(detail, self._api_key)})",
+            status_code=0,
+            write=True,
+            outcome="unknown",
+        )
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        side_effect: bool = False,
+        **_kw: Any,
+    ) -> Any:
+        """Generic entry used by generated tools: "/api/<service>" -> service=<service>."""
+        service = path.split("?", 1)[0].strip("/")
+        if service.startswith("api/"):
+            service = service[4:]
+        return await self.call(service, params, side_effect=side_effect)
+
+    async def _call_once(self, service: str, query: dict[str, Any]) -> Any:
+        """A change: sent exactly once, no retry, no redirect following."""
+        target = f"{self._base_url}/api/"
+        try:
+            resp = await _get_write_client().get(target, params=query)
+        except httpx.RequestError as e:
+            raise self._unknown(type(e).__name__) from None
+        except Exception as e:  # anything else that stops the call leaves the outcome open
+            raise self._unknown(type(e).__name__) from None
+
+        status = resp.status_code
+        if status == 429:
+            raise NableError(NOT_RUN_MESSAGE, status_code=429, write=True, outcome="not_run")
+        if 400 <= status < 500 and status != 408:
+            body = scrub(resp.text[:300], self._api_key)
+            raise NableError(
+                f"HTTP {status}: {body}", status_code=status, write=True, outcome="refused"
+            )
+        if status != 200 and not (200 <= status < 300):
+            raise self._unknown(f"HTTP {status}")
+        if not resp.text.strip():
+            raise self._unknown("empty response")
+        try:
+            root = ET.fromstring(resp.text)
+        except ET.ParseError:
+            raise self._unknown("response was not valid XML") from None
+        error = root.find("error")
+        if error is not None:
+            message = scrub(error.findtext("message") or "Unknown error", self._api_key)
+            raise NableError(
+                message,
+                xml_error_code=error.findtext("errorcode"),
+                write=True,
+                outcome="refused",
+            )
+        status_attr = (root.attrib.get("status") or "").strip().upper()
+        if status_attr != "OK":
+            # only an explicit OK confirms a change; FAIL without detail, a missing status or an
+            # unexpected page leaves the outcome open
+            raise self._unknown("response did not confirm the change")
+        return _elem_to_obj(root)
+
+    async def call(
+        self, service: str, params: dict | None = None, *, side_effect: bool = False
+    ) -> Any:
         query: dict[str, Any] = {"apikey": self._api_key, "service": service}
         for key, value in (params or {}).items():
             if value is not None:
                 query[key] = value
+
+        if side_effect:
+            return await self._call_once(service, query)
 
         target = f"{self._base_url}/api/"
         client = _get_http_client()
@@ -208,7 +355,9 @@ class NableClient:
                 if attempt < _MAX_RETRIES:
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
-                raise NableError(f"Could not reach {target!r}: {e}", status_code=0) from None
+                raise NableError(
+                    f"Could not reach {target!r}: {scrub(str(e), self._api_key)}", status_code=0
+                ) from None
 
             if resp.status_code in _RETRYABLE_HTTP_STATUS and attempt < _MAX_RETRIES:
                 await asyncio.sleep(self._retry_delay(resp, attempt))
@@ -216,7 +365,8 @@ class NableClient:
 
             if resp.status_code >= 400:
                 raise NableError(
-                    f"HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code
+                    f"HTTP {resp.status_code}: {scrub(resp.text[:300], self._api_key)}",
+                    status_code=resp.status_code,
                 )
 
             try:
@@ -230,7 +380,7 @@ class NableClient:
         # Unreachable in practice (loop always returns or raises above), but
         # keeps type checkers happy and guards against future edits.
         if last_exc:
-            raise NableError(f"{last_exc}", status_code=0) from last_exc
+            raise NableError(scrub(str(last_exc), self._api_key), status_code=0) from None
         raise NableError("request failed with no response", status_code=0)
 
     def _retry_delay(self, resp: httpx.Response, attempt: int) -> float:
@@ -247,12 +397,12 @@ class NableClient:
             root = ET.fromstring(xml_text)
         except ET.ParseError as e:
             raise NableError(
-                f"Malformed XML response: {e}", code_override="upstream_error"
+                f"Malformed XML response: {scrub(str(e), self._api_key)}", code_override="upstream_error"
             ) from None
 
         error = root.find("error")
         if error is not None:
-            message = error.findtext("message") or "Unknown error"
+            message = scrub(error.findtext("message") or "Unknown error", self._api_key)
             code = error.findtext("errorcode")
             raise NableError(message, xml_error_code=code)
 

@@ -85,6 +85,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], NableClient | None]) -> 
                     "outofofficehoursemail": outofofficehoursemail,
                     "outofofficehourssms": outofofficehourssms,
                 },
+                side_effect=True,
             )
             return dump_json_capped(result)
         except NableError as e:
@@ -126,6 +127,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], NableClient | None]) -> 
                     "workstationtemplate": workstationtemplate,
                     "servertemplate": servertemplate,
                 },
+                side_effect=True,
             )
             return dump_json_capped(result)
         except NableError as e:
