@@ -76,7 +76,9 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(
+    settings: Settings, check_grant: Callable[[str], bool] | None = None
+) -> FastMCP:
     """Build the FastMCP server instance and register all N-able RMM tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -101,7 +103,8 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "nable_rmm_get_performance_history) report monitoring/health data for a "
             "device. Typical flow: nable_rmm_get_clients -> nable_rmm_get_sites -> "
             "nable_rmm_get_servers/get_workstations -> checks tools on a deviceid. "
-            "All tools are read-only except the two create_* tools."
+            "All tools are read-only except the two create_* tools. Further tools "
+            "exist only when enabled for the caller."
         ),
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         stateless_http=True,
@@ -115,5 +118,12 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     clients_sites.register(mcp, client_factory)
     devices.register(mcp, client_factory)
     checks.register(mcp, client_factory)
+
+    # Spec-generated tools: every one is off by default and only registered
+    # when the server supplies check_grant (explicit-grant gate).
+    from .tools import generated
+
+    old_tools = {t.name for t in mcp._tool_manager.list_tools()}
+    generated.register(mcp, client_factory, check_grant=check_grant, existing=old_tools)
 
     return mcp
