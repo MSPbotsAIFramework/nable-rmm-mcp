@@ -192,3 +192,23 @@ async def test_generated_write_envelope_agrees(monkeypatch):
     out = json.loads(await mcp._tool_manager.get_tool(op["name"]).fn(**args))
     assert out["error"]["retryable"] is False and "may already have been carried out" in out["error"]["message"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("body", [
+    "<result/>",
+    "<result><foo>bar</foo></result>",
+    "<html><body>Login</body></html>",
+    "<result status='FAIL'/>",
+    "<result status=''><x>1</x></result>",
+])
+async def test_200_without_ok_status_is_unknown(monkeypatch, body):
+    c, calls = _client(monkeypatch, lambda r: httpx.Response(200, text=body))
+    with pytest.raises(NableError) as e:
+        await _write(c)
+    _unknown(e)
+    assert len(calls) == 1
+
+
+async def test_200_with_ok_status_case_insensitive(monkeypatch):
+    c, _ = _client(monkeypatch, lambda r: httpx.Response(200, text="<result status='ok'><itemid>7</itemid></result>"))
+    assert (await _write(c))["itemid"] == "7"

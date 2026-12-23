@@ -26,3 +26,8 @@ UNTESTED = True
 # the answer is an installer file, not XML: it cannot be carried as text
 EXCLUDED: dict[str, str] = {"nable_rmm_get_site_installation_package": "returns a binary installer file"}
 NEVER_SERVED: frozenset = frozenset()
+# state changes that cannot be undone through this API
+OVERWRITES = frozenset((
+    "nable_rmm_task_run_now", "nable_rmm_patch_retry", "nable_rmm_patch_reprocess",
+    "nable_rmm_patch_approve", "nable_rmm_clear_check", "nable_rmm_mav_quarantine_release",
+))

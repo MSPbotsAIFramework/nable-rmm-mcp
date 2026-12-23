@@ -325,13 +325,11 @@ class NableClient:
                 write=True,
                 outcome="refused",
             )
-        if (root.attrib.get("status") or "").upper() == "FAIL":
-            raise NableError(
-                "Request failed with no error detail in response",
-                write=True,
-                outcome="refused",
-                code_override="invalid_argument",
-            )
+        status_attr = (root.attrib.get("status") or "").strip().upper()
+        if status_attr != "OK":
+            # only an explicit OK confirms a change; FAIL without detail, a missing status or an
+            # unexpected page leaves the outcome open
+            raise self._unknown("response did not confirm the change")
         return _elem_to_obj(root)
 
     async def call(
